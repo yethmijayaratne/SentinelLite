@@ -4,6 +4,7 @@
 
 ![Python](https://img.shields.io/badge/Python-3.13-blue?logo=python&logoColor=white)
 ![Algorithm](https://img.shields.io/badge/Hashing-SHA--256-green)
+![Tests](https://github.com/yethmijayaratne/SentinelLite/actions/workflows/tests.yml/badge.svg)
 ![GitHub last commit](https://img.shields.io/github/last-commit/yethmijayaratne/SentinelLite)
 ![GitHub repo size](https://img.shields.io/github/repo-size/yethmijayaratne/SentinelLite)
 ![Status](https://img.shields.io/badge/Status-In%20Development-orange)
@@ -68,6 +69,7 @@ py -m unittest discover -s tests -v
 - JSON
 - pathlib and os
 - unittest
+- GitHub Actions
 
 ## Project Status
 
