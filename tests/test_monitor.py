@@ -119,6 +119,36 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
         self.assertIn("Invalid folder path", messages)
 
+    # Test 7: Corrupted baseline handling
+    def test_corrupted_baseline(self):
+        self.baseline_file.write_text(
+            "{ invalid json",
+            encoding="utf-8"
+        )
+
+        output = self.run_monitor()
+
+        self.assertIn("Error loading baseline", output)
+
+    # Test 8: Invalid baseline structure
+    def test_invalid_baseline_structure(self):
+        self.baseline_file.write_text(
+            '["invalid", "baseline"]',
+            encoding="utf-8"
+        )
+
+        output = self.run_monitor()
+
+        self.assertIn("Invalid baseline format", output)
+
+    # Test 9: Empty baseline handling
+    def test_empty_baseline(self):
+        self.save_baseline({})
+
+        output = self.run_monitor()
+
+        self.assertIn("[NEW] sample.txt", output)
+
 
 if __name__ == "__main__":
     unittest.main()
