@@ -1,0 +1,13 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Generated baseline
+baseline.json
+
+# Virtual environments
+venv/
+.venv/
+
+# IDE files
+.vscode/
