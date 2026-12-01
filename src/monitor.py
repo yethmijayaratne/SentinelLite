@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+
 from src.integrity import calculate_hash
 
 
@@ -27,6 +28,7 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
 
     current_files = {}
     scan_errors = []
+    scan_failed_files = set()
 
     for file_path in folder.rglob("*"):
 
@@ -40,6 +42,7 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
 
             except (PermissionError, OSError) as error:
                 scan_errors.append(f"{relative_path}: {error}")
+                scan_failed_files.add(relative_path)
 
     modified = []
     new_files = []
@@ -56,8 +59,7 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
 
     # Detect deleted files
     for filename in baseline:
-
-        if filename not in current_files:
+        if filename not in current_files and filename not in scan_failed_files:
             deleted.append(filename)
 
     print("\n===== SENTINELLITE SCAN REPORT =====")
