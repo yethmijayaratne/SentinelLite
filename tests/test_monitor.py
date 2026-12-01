@@ -5,124 +5,132 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from src.integrity import calculate_hash
 from src.monitor import verify_integrity
 
 
 class TestFileIntegrityMonitor(unittest.TestCase):
 
     def setUp(self):
-        # Create a temporary directory for each test
         self.temp_dir = tempfile.TemporaryDirectory()
 
-        self.test_folder = Path(self.temp_dir.name) / "test_files"
+        self.test_folder = Path(self.temp_dir.name) / "test_folder"
         self.test_folder.mkdir()
 
         self.baseline_file = Path(self.temp_dir.name) / "baseline.json"
 
-        # Create a sample file
-        self.sample_file = self.test_folder / "sample.txt"
-        self.sample_file.write_text(
-            "Original content",
-            encoding="utf-8"
-        )
-
-        # Create baseline using the original file hash
-        baseline = {
-            "sample.txt": self.calculate_test_hash(self.sample_file)
-        }
-
-        self.save_baseline(baseline)
-
     def tearDown(self):
-        # Clean up temporary files after each test
         self.temp_dir.cleanup()
 
-    def calculate_test_hash(self, file_path):
-        import hashlib
+    def create_baseline(self):
+        baseline = {}
 
-        sha256 = hashlib.sha256()
-        sha256.update(file_path.read_bytes())
+        for file_path in self.test_folder.rglob("*"):
+            if file_path.is_file():
+                relative_path = str(
+                    file_path.relative_to(self.test_folder)
+                )
+                baseline[relative_path] = calculate_hash(file_path)
 
-        return sha256.hexdigest()
-
-    def save_baseline(self, baseline):
         with open(self.baseline_file, "w", encoding="utf-8") as file:
-            json.dump(baseline, file)
+            json.dump(baseline, file, indent=4)
 
     def run_monitor(self):
-        with patch("builtins.print") as mock_print:
+        with patch("builtins.print") as mocked_print:
             verify_integrity(
                 self.test_folder,
                 self.baseline_file
             )
 
-        return "\n".join(
-            str(call.args[0])
-            for call in mock_print.call_args_list
-            if call.args
+        output = "\n".join(
+            " ".join(str(arg) for arg in call.args)
+            for call in mocked_print.call_args_list
         )
 
-    # Test 1: Modified file detection
+        return output
+
+    # --------------------------------------------------
+    # BASIC FILE MONITORING TESTS
+    # --------------------------------------------------
+
     def test_modified_file_detection(self):
-        self.sample_file.write_text(
-            "Modified content",
-            encoding="utf-8"
+        test_file = self.test_folder / "test.txt"
+        test_file.write_text("Original content")
+
+        self.create_baseline()
+
+        test_file.write_text("Modified content")
+
+        output = self.run_monitor()
+
+        self.assertIn("[MODIFIED] test.txt", output)
+
+    def test_new_file_detection(self):
+        existing_file = self.test_folder / "existing.txt"
+        existing_file.write_text("Existing content")
+
+        self.create_baseline()
+
+        new_file = self.test_folder / "new.txt"
+        new_file.write_text("New content")
+
+        output = self.run_monitor()
+
+        self.assertIn("[NEW] new.txt", output)
+
+    def test_deleted_file_detection(self):
+        test_file = self.test_folder / "deleted.txt"
+        test_file.write_text("This file will be deleted")
+
+        self.create_baseline()
+
+        test_file.unlink()
+
+        output = self.run_monitor()
+
+        self.assertIn("[DELETED] deleted.txt", output)
+
+    def test_unchanged_file_detection(self):
+        test_file = self.test_folder / "unchanged.txt"
+        test_file.write_text("Original content")
+
+        self.create_baseline()
+
+        output = self.run_monitor()
+
+        self.assertIn(
+            "No changes detected. Folder integrity verified.",
+            output
         )
 
-        output = self.run_monitor()
+    # --------------------------------------------------
+    # BASELINE VALIDATION TESTS
+    # --------------------------------------------------
 
-        self.assertIn("[MODIFIED] sample.txt", output)
-
-    # Test 2: New file detection
-    def test_new_file_detection(self):
-        new_file = self.test_folder / "newfile.txt"
-        new_file.write_text("New content", encoding="utf-8")
-
-        output = self.run_monitor()
-
-        self.assertIn("[NEW] newfile.txt", output)
-
-    # Test 3: Deleted file detection
-    def test_deleted_file_detection(self):
-        self.sample_file.unlink()
-
-        output = self.run_monitor()
-
-        self.assertIn("[DELETED] sample.txt", output)
-
-    # Test 4: Unchanged file detection
-    def test_unchanged_file_detection(self):
-        output = self.run_monitor()
-
-        self.assertIn("No changes detected", output)
-
-    # Test 5: Missing baseline handling
     def test_missing_baseline(self):
-        self.baseline_file.unlink()
-
         output = self.run_monitor()
 
         self.assertIn("Baseline file not found", output)
 
-    # Test 6: Invalid folder handling
     def test_invalid_folder(self):
-        invalid_folder = self.test_folder / "missing"
+        invalid_folder = self.test_folder / "does_not_exist"
 
-        with patch("builtins.print") as mock_print:
-            verify_integrity(invalid_folder, self.baseline_file)
+        with patch("builtins.print") as mocked_print:
+            verify_integrity(
+                invalid_folder,
+                self.baseline_file
+            )
 
-        messages = " ".join(
-            str(call.args[0])
-            for call in mock_print.call_args_list
-            if call.args
+        output = "\n".join(
+            " ".join(str(arg) for arg in call.args)
+            for call in mocked_print.call_args_list
         )
 
-        self.assertIn("Invalid folder path", messages)
+        self.assertIn("Invalid folder path", output)
 
-    # Test 7: Corrupted baseline handling
     def test_corrupted_baseline(self):
         self.baseline_file.write_text(
-            "{ invalid json",
+            "{ invalid json content",
             encoding="utf-8"
         )
 
@@ -130,88 +138,93 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
         self.assertIn("Error loading baseline", output)
 
-    # Test 8: Invalid baseline structure
     def test_invalid_baseline_structure(self):
-        self.baseline_file.write_text(
-            '["invalid", "baseline"]',
-            encoding="utf-8"
-        )
+        with open(self.baseline_file, "w", encoding="utf-8") as file:
+            json.dump(["invalid", "baseline", "structure"], file)
 
         output = self.run_monitor()
 
         self.assertIn("Invalid baseline format", output)
 
-    # Test 9: Empty baseline handling
     def test_empty_baseline(self):
-        self.save_baseline({})
+        with open(self.baseline_file, "w", encoding="utf-8") as file:
+            json.dump({}, file)
 
         output = self.run_monitor()
 
-        self.assertIn("[NEW] sample.txt", output)
+        self.assertIn("New files: 0", output)
+        self.assertIn("Deleted files: 0", output)
 
+    # --------------------------------------------------
+    # RECURSIVE DIRECTORY MONITORING TESTS
+    # --------------------------------------------------
 
-
-    # Test 10: Modified file inside nested directory
     def test_nested_modified_file_detection(self):
         nested_folder = self.test_folder / "documents" / "reports"
         nested_folder.mkdir(parents=True)
 
         nested_file = nested_folder / "report.txt"
-        nested_file.write_text("Original report", encoding="utf-8")
+        nested_file.write_text("Original report")
 
-        relative_path = str(nested_file.relative_to(self.test_folder))
+        self.create_baseline()
 
-        baseline = {
-            relative_path: self.calculate_test_hash(nested_file)
-        }
-        self.save_baseline(baseline)
+        nested_file.write_text("Modified report")
 
-        nested_file.write_text("Updated report", encoding="utf-8")
-
-        output = self.run_monitor()
-
-        self.assertIn(f"[MODIFIED] {relative_path}", output)
-
- 
-
-    # Test 11: New file inside nested directory
-    def test_nested_new_file_detection(self):
-        nested_folder = self.test_folder / "documents" / "reports"
-        nested_folder.mkdir(parents=True)
-
-        new_file = nested_folder / "new_report.txt"
-        new_file.write_text("New report", encoding="utf-8")
+        relative_path = str(
+            nested_file.relative_to(self.test_folder)
+        )
 
         output = self.run_monitor()
 
         self.assertIn(
-            "[NEW] documents\\reports\\new_report.txt",
+            f"[MODIFIED] {relative_path}",
             output
         )
 
+    def test_nested_new_file_detection(self):
+        nested_folder = self.test_folder / "documents" / "reports"
+        nested_folder.mkdir(parents=True)
 
-    # Test 12: Deleted file inside nested directory
+        baseline_file = nested_folder / "old_report.txt"
+        baseline_file.write_text("Original report")
+
+        self.create_baseline()
+
+        new_file = nested_folder / "new_report.txt"
+        new_file.write_text("New report")
+
+        relative_path = str(
+            new_file.relative_to(self.test_folder)
+        )
+
+        output = self.run_monitor()
+
+        self.assertIn(
+            f"[NEW] {relative_path}",
+            output
+        )
+
     def test_nested_deleted_file_detection(self):
         nested_folder = self.test_folder / "documents" / "reports"
         nested_folder.mkdir(parents=True)
 
         nested_file = nested_folder / "old_report.txt"
-        nested_file.write_text("Old report", encoding="utf-8")
+        nested_file.write_text("Report to be deleted")
 
-        relative_path = str(nested_file.relative_to(self.test_folder))
-
-        baseline = {
-            relative_path: self.calculate_test_hash(nested_file)
-        }
-        self.save_baseline(baseline)
+        self.create_baseline()
 
         nested_file.unlink()
 
+        relative_path = str(
+            nested_file.relative_to(self.test_folder)
+        )
+
         output = self.run_monitor()
 
-        self.assertIn(f"[DELETED] {relative_path}", output)
-
-
+        self.assertIn(
+            f"[DELETED] {relative_path}",
+            output
+        )
 
 
 if __name__ == "__main__":
