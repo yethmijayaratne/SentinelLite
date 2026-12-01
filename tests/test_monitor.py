@@ -150,5 +150,69 @@ class TestFileIntegrityMonitor(unittest.TestCase):
         self.assertIn("[NEW] sample.txt", output)
 
 
+
+    # Test 10: Modified file inside nested directory
+    def test_nested_modified_file_detection(self):
+        nested_folder = self.test_folder / "documents" / "reports"
+        nested_folder.mkdir(parents=True)
+
+        nested_file = nested_folder / "report.txt"
+        nested_file.write_text("Original report", encoding="utf-8")
+
+        relative_path = str(nested_file.relative_to(self.test_folder))
+
+        baseline = {
+            relative_path: self.calculate_test_hash(nested_file)
+        }
+        self.save_baseline(baseline)
+
+        nested_file.write_text("Updated report", encoding="utf-8")
+
+        output = self.run_monitor()
+
+        self.assertIn(f"[MODIFIED] {relative_path}", output)
+
+ 
+
+    # Test 11: New file inside nested directory
+    def test_nested_new_file_detection(self):
+        nested_folder = self.test_folder / "documents" / "reports"
+        nested_folder.mkdir(parents=True)
+
+        new_file = nested_folder / "new_report.txt"
+        new_file.write_text("New report", encoding="utf-8")
+
+        output = self.run_monitor()
+
+        self.assertIn(
+            "[NEW] documents\\reports\\new_report.txt",
+            output
+        )
+
+
+    # Test 12: Deleted file inside nested directory
+    def test_nested_deleted_file_detection(self):
+        nested_folder = self.test_folder / "documents" / "reports"
+        nested_folder.mkdir(parents=True)
+
+        nested_file = nested_folder / "old_report.txt"
+        nested_file.write_text("Old report", encoding="utf-8")
+
+        relative_path = str(nested_file.relative_to(self.test_folder))
+
+        baseline = {
+            relative_path: self.calculate_test_hash(nested_file)
+        }
+        self.save_baseline(baseline)
+
+        nested_file.unlink()
+
+        output = self.run_monitor()
+
+        self.assertIn(f"[DELETED] {relative_path}", output)
+
+
+
+
 if __name__ == "__main__":
     unittest.main()
