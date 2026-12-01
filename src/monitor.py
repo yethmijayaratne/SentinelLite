@@ -1,6 +1,7 @@
-import json
-from pathlib import Path
 
+import json
+import os
+from pathlib import Path
 
 from src.integrity import calculate_hash
 
@@ -22,6 +23,10 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
         with open(baseline_path, "r", encoding="utf-8") as file:
             baseline = json.load(file)
 
+        if not isinstance(baseline, dict):
+            print("Error: Invalid baseline format.")
+            return
+
     except (json.JSONDecodeError, OSError) as error:
         print(f"Error loading baseline: {error}")
         return
@@ -29,11 +34,29 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
     current_files = {}
     scan_errors = []
     scan_failed_files = set()
+    scan_failed_directories = set()
 
-    for file_path in folder.rglob("*"):
+    # Handle directory traversal errors
+    def handle_walk_error(error):
 
-        if file_path.is_file():
+        failed_path = Path(error.filename)
 
+        try:
+            relative_path = str(failed_path.relative_to(folder))
+        except ValueError:
+            relative_path = "."
+
+        scan_errors.append(f"{relative_path}: {error}")
+        scan_failed_directories.add(relative_path)
+
+    # Scan directory recursively
+    for root, directories, filenames in os.walk(
+        folder, onerror=handle_walk_error
+    ):
+
+        for filename in filenames:
+
+            file_path = Path(root) / filename
             relative_path = str(file_path.relative_to(folder))
 
             try:
@@ -59,9 +82,24 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
 
     # Detect deleted files
     for filename in baseline:
-        if filename not in current_files and filename not in scan_failed_files:
-            deleted.append(filename)
 
+        if filename in current_files or filename in scan_failed_files:
+            continue
+
+        file_path = Path(filename)
+
+        # Do not report files inside inaccessible directories as deleted
+        if any(
+            directory == "."
+            or directory == str(file_path.parent)
+            or str(file_path.parent).startswith(directory + os.sep)
+            for directory in scan_failed_directories
+        ):
+            continue
+
+        deleted.append(filename)
+
+    # Display scan report
     print("\n===== SENTINELLITE SCAN REPORT =====")
 
     print(f"\nModified files: {len(modified)}")
@@ -82,5 +120,8 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
 
     if not modified and not new_files and not deleted and not scan_errors:
         print("\nNo changes detected. Folder integrity verified.")
+
+    elif scan_errors:
+        print("\nWARNING: Scan incomplete. Some locations could not be accessed.")
 
     print("\n===================================")
