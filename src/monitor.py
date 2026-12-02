@@ -1,7 +1,7 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from src.integrity import calculate_hash
 
@@ -27,6 +27,12 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
             print("Error: Invalid baseline format.")
             return
 
+        # Support older baselines containing Windows-style paths
+        baseline = {
+            str(PurePosixPath(filename.replace("\\", "/"))): file_hash
+            for filename, file_hash in baseline.items()
+        }
+
     except (json.JSONDecodeError, OSError) as error:
         print(f"Error loading baseline: {error}")
         return
@@ -39,11 +45,14 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
     # Handle directory traversal errors
     def handle_walk_error(error):
 
-        failed_path = Path(error.filename)
+        if error.filename:
+            failed_path = Path(error.filename)
 
-        try:
-            relative_path = str(failed_path.relative_to(folder))
-        except ValueError:
+            try:
+                relative_path = failed_path.relative_to(folder).as_posix()
+            except ValueError:
+                relative_path = "."
+        else:
             relative_path = "."
 
         scan_errors.append(f"{relative_path}: {error}")
@@ -57,7 +66,7 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
         for filename in filenames:
 
             file_path = Path(root) / filename
-            relative_path = str(file_path.relative_to(folder))
+            relative_path = file_path.relative_to(folder).as_posix()
 
             try:
                 current_hash = calculate_hash(file_path)
@@ -86,13 +95,14 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
         if filename in current_files or filename in scan_failed_files:
             continue
 
-        file_path = Path(filename)
+        file_path = PurePosixPath(filename)
+        parent_path = file_path.parent.as_posix()
 
         # Do not report files inside inaccessible directories as deleted
         if any(
             directory == "."
-            or directory == str(file_path.parent)
-            or str(file_path.parent).startswith(directory + os.sep)
+            or parent_path == directory
+            or parent_path.startswith(directory + "/")
             for directory in scan_failed_directories
         ):
             continue
