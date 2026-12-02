@@ -27,9 +27,10 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
         for file_path in self.test_folder.rglob("*"):
             if file_path.is_file():
-                relative_path = str(
-                    file_path.relative_to(self.test_folder)
-                )
+                relative_path = file_path.relative_to(
+                    self.test_folder
+                ).as_posix()
+
                 baseline[relative_path] = calculate_hash(file_path)
 
         with open(self.baseline_file, "w", encoding="utf-8") as file:
@@ -170,9 +171,9 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
         nested_file.write_text("Modified report")
 
-        relative_path = str(
-            nested_file.relative_to(self.test_folder)
-        )
+        relative_path = nested_file.relative_to(
+            self.test_folder
+        ).as_posix()
 
         output = self.run_monitor()
 
@@ -193,9 +194,9 @@ class TestFileIntegrityMonitor(unittest.TestCase):
         new_file = nested_folder / "new_report.txt"
         new_file.write_text("New report")
 
-        relative_path = str(
-            new_file.relative_to(self.test_folder)
-        )
+        relative_path = new_file.relative_to(
+            self.test_folder
+        ).as_posix()
 
         output = self.run_monitor()
 
@@ -215,9 +216,9 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
         nested_file.unlink()
 
-        relative_path = str(
-            nested_file.relative_to(self.test_folder)
-        )
+        relative_path = nested_file.relative_to(
+            self.test_folder
+        ).as_posix()
 
         output = self.run_monitor()
 
@@ -225,6 +226,27 @@ class TestFileIntegrityMonitor(unittest.TestCase):
             f"[DELETED] {relative_path}",
             output
         )
+
+    # --------------------------------------------------
+    # CROSS-PLATFORM PATH NORMALIZATION TESTS
+    # --------------------------------------------------
+
+    def test_baseline_uses_forward_slashes(self):
+        nested_folder = self.test_folder / "documents" / "reports"
+        nested_folder.mkdir(parents=True)
+
+        nested_file = nested_folder / "report.txt"
+        nested_file.write_text("Test report")
+
+        self.create_baseline()
+
+        with open(self.baseline_file, "r", encoding="utf-8") as file:
+            baseline = json.load(file)
+
+        self.assertIn("documents/reports/report.txt", baseline)
+
+        for filename in baseline:
+            self.assertNotIn("\\", filename)
 
 
 if __name__ == "__main__":

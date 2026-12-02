@@ -1,3 +1,4 @@
+
 import json
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def create_baseline(folder_path, output_file="baseline.json"):
             try:
                 file_hash = calculate_hash(file_path)
 
-                relative_path = str(file_path.relative_to(folder))
+                relative_path = file_path.relative_to(folder).as_posix()
 
                 baseline[relative_path] = file_hash
 
