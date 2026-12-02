@@ -33,7 +33,7 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
             for filename, file_hash in baseline.items()
         }
 
-    except (json.JSONDecodeError, OSError) as error:
+    except (json.JSONDecodeError, OSError, RuntimeError) as error:
         print(f"Error loading baseline: {error}")
         return
 
@@ -41,6 +41,17 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
     scan_errors = []
     scan_failed_files = set()
     scan_failed_directories = set()
+    absolute_baseline_path = baseline_path.absolute()
+    try:
+        resolved_baseline_path = baseline_path.resolve()
+    except (OSError, RuntimeError) as error:
+        try:
+            baseline_relative_path = absolute_baseline_path.relative_to(folder).as_posix()
+        except ValueError:
+            baseline_relative_path = absolute_baseline_path.as_posix()
+        scan_errors.append(f"{baseline_relative_path}: {error}")
+        scan_failed_files.add(baseline_relative_path)
+        resolved_baseline_path = None
 
     # Handle directory traversal errors
     def handle_walk_error(error):
@@ -69,10 +80,15 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
             relative_path = file_path.relative_to(folder).as_posix()
 
             try:
+                if resolved_baseline_path is None:
+                    if file_path.absolute() == absolute_baseline_path:
+                        continue
+                elif file_path.resolve() == resolved_baseline_path:
+                    continue
                 current_hash = calculate_hash(file_path)
                 current_files[relative_path] = current_hash
 
-            except (PermissionError, OSError) as error:
+            except (PermissionError, OSError, RuntimeError) as error:
                 scan_errors.append(f"{relative_path}: {error}")
                 scan_failed_files.add(relative_path)
 
