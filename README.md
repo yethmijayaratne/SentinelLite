@@ -17,6 +17,7 @@ It establishes a trusted baseline of file hashes and compares subsequent scans a
 
 - **SHA-256 Hashing:** Uses SHA-256 to calculate file hashes.
 - **Baseline Creation:** Generates a baseline containing file paths and their corresponding hashes.
+- **Reliable Baseline Creation:** Writes baselines atomically and refuses incomplete scans.
 - **Recursive Scanning:** Scans files across nested directories.
 - **Change Detection:** Identifies modified, newly created, and deleted files.
 - **Error Handling:** Handles invalid paths, missing baselines, and file access errors.

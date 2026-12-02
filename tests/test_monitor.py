@@ -104,6 +104,29 @@ class TestFileIntegrityMonitor(unittest.TestCase):
             output
         )
 
+    def test_path_resolution_errors_are_reported_without_marking_file_deleted(self):
+        test_file = self.test_folder / "unresolved.txt"
+        test_file.write_text("Original content")
+        self.create_baseline()
+        original_resolve = Path.resolve
+
+        for error in (OSError("resolve failed"), RuntimeError("resolve failed")):
+            with self.subTest(error=type(error).__name__):
+
+                def resolve_with_error(path, *args, **kwargs):
+                    if path == test_file:
+                        raise error
+                    return original_resolve(path, *args, **kwargs)
+
+                with patch.object(
+                    Path, "resolve", autospec=True, side_effect=resolve_with_error
+                ):
+                    output = self.run_monitor()
+
+                self.assertIn("Scan errors: 1", output)
+                self.assertIn("[ERROR] unresolved.txt: resolve failed", output)
+                self.assertNotIn("[DELETED] unresolved.txt", output)
+
     # --------------------------------------------------
     # BASELINE VALIDATION TESTS
     # --------------------------------------------------
