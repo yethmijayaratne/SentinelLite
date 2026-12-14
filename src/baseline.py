@@ -8,6 +8,7 @@ from src.baseline_format import BaselineFormatError, serialize_authenticated_bas
 from src.integrity import calculate_hash
 from src.key_store import KeyStoreError, load_key
 
+_POSIX_DIR_FD_REQUIRED = (os.open, os.stat, os.unlink, os.rename)
 
 @dataclass
 class BaselineResult:
@@ -51,7 +52,7 @@ def _open_posix_destination_parent(destination: Path):
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
         raise AtomicWriteError("POSIX descriptor-relative destination handling is unavailable.")
-    required_dir_fd = (os.open, os.stat, os.unlink, os.rename)
+    required_dir_fd = _POSIX_DIR_FD_REQUIRED
     supported_dir_fd = getattr(os, "supports_dir_fd", set())
     if not all(function in supported_dir_fd for function in required_dir_fd):
         raise AtomicWriteError(
