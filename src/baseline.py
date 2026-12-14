@@ -1,10 +1,12 @@
-import json
 import os
-import tempfile
+import secrets
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.baseline_format import BaselineFormatError, serialize_authenticated_baseline
 from src.integrity import calculate_hash
+from src.key_store import KeyStoreError, load_key
 
 
 @dataclass
@@ -13,6 +15,186 @@ class BaselineResult:
     file_count: int
     output_path: Path | None
     errors: list[str]
+
+
+class AtomicWriteError(Exception):
+    """Raised when a baseline destination cannot be handled safely."""
+
+
+def _reject_windows_reparse_components(path: Path) -> None:
+    """Reject symlinks and reparse points in every existing path component."""
+    absolute = Path(os.path.abspath(path))
+    if absolute.anchor:
+        current = Path(absolute.anchor)
+    else:
+        current = Path.cwd()
+    parts = absolute.parts[1:] if absolute.anchor else absolute.parts
+    for component in parts:
+        current = current / component
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise AtomicWriteError(f"Could not inspect destination path {current}: {error}") from error
+        attributes = getattr(info, "st_file_attributes", 0)
+        if stat.S_ISLNK(info.st_mode) or attributes & 0x400:
+            raise AtomicWriteError(
+                f"Symlink or reparse point is not allowed in destination path: {current}"
+            )
+
+
+def _open_posix_destination_parent(destination: Path):
+    """Open every parent component with O_DIRECTORY|O_NOFOLLOW and retain it."""
+    absolute = Path(os.path.abspath(destination))
+    parent = absolute.parent
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        raise AtomicWriteError("POSIX descriptor-relative destination handling is unavailable.")
+    required_dir_fd = (os.open, os.stat, os.unlink, os.replace)
+    supported_dir_fd = getattr(os, "supports_dir_fd", set())
+    if not all(function in supported_dir_fd for function in required_dir_fd):
+        raise AtomicWriteError(
+            "POSIX descriptor-relative filesystem operations are unavailable."
+        )
+
+    if absolute.is_absolute():
+        current_fd = os.open("/", flags)
+        components = parent.parts[1:] if parent.anchor else parent.parts
+    else:
+        current_fd = os.open(".", flags)
+        components = parent.parts
+
+    try:
+        for component in components:
+            if not component or component == absolute.anchor:
+                continue
+            try:
+                info = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
+            except (OSError, FileNotFoundError) as error:
+                raise AtomicWriteError(
+                    f"Could not inspect destination parent component {component}: {error}"
+                ) from error
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise AtomicWriteError(
+                    f"Destination parent is not a real directory: {component}"
+                )
+            next_fd = os.open(component, flags, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+        return current_fd
+    except Exception:
+        os.close(current_fd)
+        raise
+
+
+def _unlink_at(parent_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        pass
+
+
+def _atomic_write_posix(destination: Path, serialized_baseline: str) -> None:
+    """Create and atomically replace the destination relative to its parent fd."""
+    absolute = Path(os.path.abspath(destination))
+    parent_fd = _open_posix_destination_parent(absolute)
+    temporary_name = None
+    temporary_fd = None
+    try:
+        try:
+            destination_info = os.stat(
+                absolute.name, dir_fd=parent_fd, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            destination_info = None
+        except OSError as error:
+            raise AtomicWriteError(
+                f"Could not inspect destination baseline: {error}"
+            ) from error
+        if destination_info is not None and stat.S_ISLNK(destination_info.st_mode):
+            raise AtomicWriteError(
+                f"Destination baseline is a symbolic link: {absolute}"
+            )
+
+        for _ in range(128):
+            candidate = f".{absolute.name}.{secrets.token_hex(16)}.tmp"
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                temporary_fd = os.open(
+                    candidate, flags, 0o600, dir_fd=parent_fd
+                )
+                temporary_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if temporary_name is None or temporary_fd is None:
+            raise AtomicWriteError("Could not allocate a unique temporary baseline file.")
+
+        with os.fdopen(temporary_fd, "w", encoding="utf-8", closefd=True) as temporary_file:
+            temporary_fd = None
+            temporary_file.write(serialized_baseline)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+
+        os.replace(
+            temporary_name,
+            absolute.name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
+        temporary_name = None
+    except AtomicWriteError:
+        raise
+    except (OSError, TypeError, ValueError, NotImplementedError) as error:
+        raise AtomicWriteError(f"Could not write baseline: {error}") from error
+    finally:
+        if temporary_fd is not None:
+            try:
+                os.close(temporary_fd)
+            except OSError:
+                pass
+        cleanup_error = None
+        if temporary_name is not None:
+            try:
+                _unlink_at(parent_fd, temporary_name)
+            except OSError as error:
+                cleanup_error = error
+        try:
+            os.close(parent_fd)
+        except OSError as error:
+            cleanup_error = cleanup_error or error
+        if cleanup_error is not None:
+            raise AtomicWriteError(
+                f"Could not clean up atomic baseline destination: {cleanup_error}"
+            ) from cleanup_error
+
+
+def _atomic_write_windows(destination: Path, serialized_baseline: str) -> None:
+    """Fail closed until a verified Win32 handle-relative implementation exists."""
+    _reject_windows_reparse_components(destination)
+    raise AtomicWriteError(
+        "Race-resistant Windows handle-relative baseline replacement is unavailable "
+        "in this build; refusing to perform a path-based replacement."
+    )
+
+
+def _atomic_write_baseline(destination: Path, serialized_baseline: str) -> None:
+    if os.name == "nt":
+        _atomic_write_windows(destination, serialized_baseline)
+        return
+    if os.name == "posix":
+        _atomic_write_posix(destination, serialized_baseline)
+        return
+    raise AtomicWriteError(
+        f"Race-resistant atomic baseline writing is unsupported on platform {os.name}."
+    )
 
 
 def create_baseline(folder_path, output_file="baseline.json"):
@@ -98,37 +280,34 @@ def create_baseline(folder_path, output_file="baseline.json"):
             print(f"[ERROR] {error}")
         return BaselineResult(False, len(baseline), output_path, errors)
 
-    temporary_path = None
-    file_descriptor = None
     try:
-        file_descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{output_path.name}.",
-            suffix=".tmp",
-            dir=output_path.parent,
-        )
-        temporary_path = Path(temporary_name)
-        file_handle = os.fdopen(file_descriptor, "w", encoding="utf-8")
-        file_descriptor = None
-        with file_handle:
-            json.dump(baseline, file_handle, indent=4)
-            file_handle.flush()
-            os.fsync(file_handle.fileno())
-        os.replace(temporary_path, output_path)
-        temporary_path = None
+        key = load_key()
+    except KeyStoreError as error:
+        errors.append(f"Could not load authentication key: {error}")
+        print("Baseline creation failed: authentication key unavailable.")
+        for key_error in errors:
+            print(f"[ERROR] {key_error}")
+        return BaselineResult(False, len(baseline), output_path, errors)
+
+    try:
+        serialized_baseline = serialize_authenticated_baseline(baseline, key)
+    except BaselineFormatError as error:
+        errors.append(f"Could not serialize authenticated baseline: {error}")
+        print("Baseline creation failed: baseline validation error.")
+        for validation_error in errors:
+            print(f"[ERROR] {validation_error}")
+        return BaselineResult(False, len(baseline), output_path, errors)
+
+    try:
+        _atomic_write_baseline(output_argument.absolute(), serialized_baseline)
     except (OSError, TypeError, ValueError) as error:
         errors.append(f"Could not write baseline: {error}")
-        if file_descriptor is not None:
-            try:
-                os.close(file_descriptor)
-            except OSError as close_error:
-                errors.append(f"Could not close temporary file: {close_error}")
-        if temporary_path is not None:
-            try:
-                temporary_path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_error:
-                errors.append(f"Could not remove temporary file: {cleanup_error}")
+        print("Baseline creation failed: write error.")
+        for write_error in errors:
+            print(f"[ERROR] {write_error}")
+        return BaselineResult(False, len(baseline), output_path, errors)
+    except AtomicWriteError as error:
+        errors.append(f"Could not write baseline: {error}")
         print("Baseline creation failed: write error.")
         for write_error in errors:
             print(f"[ERROR] {write_error}")
