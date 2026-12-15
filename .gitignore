@@ -11,3 +11,4 @@ venv/
 
 # IDE files
 .vscode/
+src/windows_atomic.py.before-security-descriptor-fix

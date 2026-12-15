@@ -5,7 +5,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from src.baseline_format import (
+    load_authenticated_baseline,
+    serialize_authenticated_baseline,
+)
 from src.integrity import calculate_hash
+from src.key_store import KeyFormatError, KeyNotFoundError
 from src.monitor import verify_integrity
 
 
@@ -18,9 +23,11 @@ class TestFileIntegrityMonitor(unittest.TestCase):
         self.test_folder.mkdir()
 
         self.baseline_file = Path(self.temp_dir.name) / "baseline.json"
-
-    def tearDown(self):
-        self.temp_dir.cleanup()
+        self.key = bytes(range(32))
+        key_loader = patch("src.monitor.load_key", return_value=self.key)
+        key_loader.start()
+        self.addCleanup(key_loader.stop)
+        self.addCleanup(self.temp_dir.cleanup)
 
     def create_baseline(self):
         baseline = {}
@@ -33,8 +40,9 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
                 baseline[relative_path] = calculate_hash(file_path)
 
-        with open(self.baseline_file, "w", encoding="utf-8") as file:
-            json.dump(baseline, file, indent=4)
+        self.baseline_file.write_text(
+            serialize_authenticated_baseline(baseline, self.key), encoding="utf-8"
+        )
 
     def run_monitor(self):
         with patch("builtins.print") as mocked_print:
@@ -160,7 +168,7 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
         output = self.run_monitor()
 
-        self.assertIn("Error loading baseline", output)
+        self.assertIn("Error loading or authenticating baseline", output)
 
     def test_invalid_baseline_structure(self):
         with open(self.baseline_file, "w", encoding="utf-8") as file:
@@ -168,11 +176,13 @@ class TestFileIntegrityMonitor(unittest.TestCase):
 
         output = self.run_monitor()
 
-        self.assertIn("Invalid baseline format", output)
+        self.assertIn("Error loading or authenticating baseline", output)
+        self.assertNotIn("No changes detected", output)
 
     def test_empty_baseline(self):
-        with open(self.baseline_file, "w", encoding="utf-8") as file:
-            json.dump({}, file)
+        self.baseline_file.write_text(
+            serialize_authenticated_baseline({}, self.key), encoding="utf-8"
+        )
 
         output = self.run_monitor()
 
@@ -264,12 +274,99 @@ class TestFileIntegrityMonitor(unittest.TestCase):
         self.create_baseline()
 
         with open(self.baseline_file, "r", encoding="utf-8") as file:
-            baseline = json.load(file)
+            baseline = load_authenticated_baseline(file.read(), self.key)
 
         self.assertIn("documents/reports/report.txt", baseline)
 
         for filename in baseline:
             self.assertNotIn("\\", filename)
+
+    def test_missing_key_fails_without_success_message(self):
+        test_file = self.test_folder / "test.txt"
+        test_file.write_text("unchanged")
+        self.create_baseline()
+
+        with patch("src.monitor.load_key", side_effect=KeyNotFoundError("missing")):
+            output = self.run_monitor()
+
+        self.assertIn("authentication key", output.lower())
+        self.assertNotIn("No changes detected", output)
+
+    def test_corrupt_key_fails_without_success_message(self):
+        test_file = self.test_folder / "test.txt"
+        test_file.write_text("unchanged")
+        self.create_baseline()
+
+        with patch("src.monitor.load_key", side_effect=KeyFormatError("corrupt key")):
+            output = self.run_monitor()
+
+        self.assertIn("authentication key", output.lower())
+        self.assertNotIn("No changes detected", output)
+
+    def test_tampered_baseline_is_rejected_without_success_message(self):
+        test_file = self.test_folder / "test.txt"
+        test_file.write_text("unchanged")
+        self.create_baseline()
+        document = json.loads(self.baseline_file.read_text(encoding="utf-8"))
+        document["files"]["test.txt"] = "0" * 64
+        self.baseline_file.write_text(json.dumps(document), encoding="utf-8")
+
+        output = self.run_monitor()
+
+        self.assertIn("authentication", output.lower())
+        self.assertNotIn("No changes detected", output)
+
+    def test_wrong_key_is_rejected_without_success_message(self):
+        test_file = self.test_folder / "test.txt"
+        test_file.write_text("unchanged")
+        self.create_baseline()
+
+        with patch("src.monitor.load_key", return_value=b"x" * 32):
+            output = self.run_monitor()
+
+        self.assertIn("authentication", output.lower())
+        self.assertNotIn("No changes detected", output)
+
+    def test_legacy_plain_dictionary_baseline_is_rejected(self):
+        self.baseline_file.write_text(
+            json.dumps({"test.txt": "0" * 64}),
+            encoding="utf-8",
+        )
+
+        output = self.run_monitor()
+
+        self.assertIn("Error loading or authenticating baseline", output)
+        self.assertNotIn("No changes detected", output)
+
+    def test_unsupported_version_is_rejected(self):
+        self.baseline_file.write_text(
+            serialize_authenticated_baseline({}, self.key), encoding="utf-8"
+        )
+        document = json.loads(self.baseline_file.read_text(encoding="utf-8"))
+        document["version"] = 2
+        self.baseline_file.write_text(json.dumps(document), encoding="utf-8")
+
+        output = self.run_monitor()
+
+        self.assertIn("Unsupported baseline version", output)
+        self.assertNotIn("No changes detected", output)
+
+    def test_scan_error_does_not_report_inaccessible_file_as_deleted(self):
+        private_file = self.test_folder / "private" / "hidden.txt"
+        private_file.parent.mkdir()
+        private_file.write_text("secret")
+        self.create_baseline()
+
+        def walk_with_error(path, onerror):
+            onerror(PermissionError("denied", None, str(private_file.parent)))
+            yield str(self.test_folder), [], []
+
+        with patch("src.monitor.os.walk", side_effect=walk_with_error):
+            output = self.run_monitor()
+
+        self.assertIn("Scan errors:", output)
+        self.assertNotIn("[DELETED] private/hidden.txt", output)
+        self.assertNotIn("No changes detected", output)
 
 
 if __name__ == "__main__":

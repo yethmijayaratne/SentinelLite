@@ -1,9 +1,10 @@
 
-import json
 import os
 from pathlib import Path, PurePosixPath
 
+from src.baseline_format import BaselineFormatError, load_authenticated_baseline
 from src.integrity import calculate_hash
+from src.key_store import KeyStoreError, load_key
 
 
 def verify_integrity(folder_path, baseline_file="baseline.json"):
@@ -20,21 +21,16 @@ def verify_integrity(folder_path, baseline_file="baseline.json"):
         return
 
     try:
-        with open(baseline_path, "r", encoding="utf-8") as file:
-            baseline = json.load(file)
+        key = load_key()
+    except KeyStoreError as error:
+        print(f"Error loading authentication key: {error}")
+        return
 
-        if not isinstance(baseline, dict):
-            print("Error: Invalid baseline format.")
-            return
-
-        # Support older baselines containing Windows-style paths
-        baseline = {
-            str(PurePosixPath(filename.replace("\\", "/"))): file_hash
-            for filename, file_hash in baseline.items()
-        }
-
-    except (json.JSONDecodeError, OSError, RuntimeError) as error:
-        print(f"Error loading baseline: {error}")
+    try:
+        raw_json = baseline_path.read_text(encoding="utf-8")
+        baseline = load_authenticated_baseline(raw_json, key)
+    except (BaselineFormatError, OSError, RuntimeError, ValueError) as error:
+        print(f"Error loading or authenticating baseline: {error}")
         return
 
     current_files = {}
