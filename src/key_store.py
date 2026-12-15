@@ -471,8 +471,15 @@ def _secure_windows_acl(path: Path, directory: bool) -> None:
         advapi.SetNamedSecurityInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_int,
             ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         advapi.SetNamedSecurityInfoW.restype = ctypes.c_ulong
-        result = advapi.SetNamedSecurityInfoW(str(path), 1, 0x80000004,
-                                               None, None, acl, None)
+        result = advapi.SetNamedSecurityInfoW(
+            str(path),
+            1,
+            0x80000005,
+            sid,
+            None,
+            acl,
+            None,
+        )
         if result:
             raise KeyPermissionError(f"Cannot secure ACL for {path} (Windows error {result}).")
     finally:

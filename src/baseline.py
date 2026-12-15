@@ -235,8 +235,9 @@ def create_baseline(folder_path, output_file="baseline.json"):
 
     def relative_name(path):
         try:
-            return path.relative_to(folder).as_posix()
-        except ValueError:
+            resolved_path = path.resolve(strict=False)
+            return resolved_path.relative_to(folder).as_posix()
+        except (OSError, RuntimeError, ValueError):
             return path.as_posix()
 
     def handle_walk_error(error):
