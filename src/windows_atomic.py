@@ -58,6 +58,7 @@ _FILE_ATTRIBUTE_TAG_INFO_CLASS = 9
 _FILE_RENAME_INFO_CLASS = 3
 _FILE_DISPOSITION_INFO_CLASS = 4
 _FILE_RENAME_INFO_EX_CLASS = 22
+_FILE_RENAME_INFORMATION_CLASS = 10
 _FILE_RENAME_REPLACE_IF_EXISTS = 0x00000001
 _FILE_ID_INFO_CLASS = 0x12
 _FILE_ID_EXTD_DIRECTORY_INFO_CLASS = 0x13
@@ -863,6 +864,16 @@ class _NativeApi:
         ]
         self.nt_create_file.restype = _NTSTATUS
 
+        self.nt_set_information_file = self._ntdll.NtSetInformationFile
+        self.nt_set_information_file.argtypes = [
+            _HANDLE,
+            ctypes.POINTER(_IO_STATUS_BLOCK),
+            _HANDLE,
+            _DWORD,
+            _DWORD,
+        ]
+        self.nt_set_information_file.restype = _NTSTATUS
+
         self.nt_close = self._ntdll.NtClose
         self.nt_close.argtypes = [_HANDLE]
         self.nt_close.restype = _NTSTATUS
@@ -878,6 +889,7 @@ class _NativeApi:
 
 class _HandleState(Enum):
     OPEN = auto()
+    PUBLISHED = auto()
     CLOSING = auto()
     CLOSED = auto()
     UNRESOLVED = auto()
@@ -1167,6 +1179,40 @@ def _make_unicode_string(
     result.maximum_length = len(encoded) + ctypes.sizeof(_WCHAR)
     result.buffer = ctypes.cast(buffer, ctypes.POINTER(_WCHAR))
     return result, buffer
+
+
+def _build_file_rename_info(
+    parent_handle: int,
+    basename: str,
+) -> tuple[ctypes.Array[ctypes.c_char], int]:
+    """Build a legacy FILE_RENAME_INFO buffer for handle-relative publication."""
+    if not isinstance(basename, str) or not basename:
+        raise ValueError("Destination basename must be a non-empty string")
+
+    encoded_name = basename.encode("utf-16-le", "strict")
+    if not encoded_name:
+        raise ValueError("Destination basename must not be empty")
+    if len(encoded_name) > 0xFFFFFFFF:
+        raise ValueError("Destination basename is too long for FILE_RENAME_INFO")
+
+    name_offset = _FILE_RENAME_INFO.file_name.offset
+    total_size = name_offset + len(encoded_name)
+
+    buffer = ctypes.create_string_buffer(total_size)
+    information = ctypes.cast(
+        buffer,
+        ctypes.POINTER(_FILE_RENAME_INFO),
+    ).contents
+
+    information.replace_if_exists = 0
+    information.root_directory = parent_handle
+    information.file_name_length = len(encoded_name)
+    ctypes.memmove(
+        ctypes.addressof(buffer) + name_offset,
+        encoded_name,
+        len(encoded_name),
+    )
+    return buffer, total_size
 
 
 def _checked_win32(result: int, operation: str, api: _NativeApi) -> None:
@@ -1585,9 +1631,16 @@ class _OwnedTemporaryFile:
         "_active_operation_owner",
         "_active_operation_count",
         "name",
+        "volume",
     )
 
-    def __init__(self, handle: int, api: _NativeApi, name: str) -> None:
+    def __init__(
+        self,
+        handle: int,
+        api: _NativeApi,
+        name: str,
+        volume: _VolumeIdentity,
+    ) -> None:
         self._handle = handle
         self._api = api
         self._close_error: BaseException | None = None
@@ -1597,6 +1650,7 @@ class _OwnedTemporaryFile:
         self._active_operation_owner: int | None = None
         self._active_operation_count = 0
         self.name = name
+        self.volume = volume
 
     @property
     def _value(self) -> int:
@@ -1635,7 +1689,13 @@ class _OwnedTemporaryFile:
                     "Cannot close temporary file during an active operation"
                 )
 
-            handle = self._require_open_handle()
+            if self._state not in (
+                _HandleState.OPEN,
+                _HandleState.PUBLISHED,
+            ) or self._handle is None:
+                raise WindowsAtomicError("Temporary-file handle is not available for closing")
+
+            handle = self._handle
             self._state = _HandleState.CLOSING
             try:
                 status = _signed_ntstatus(self._api.nt_close(handle))
@@ -1684,12 +1744,13 @@ class _OwnedTemporaryFile:
             if self._state is _HandleState.UNRESOLVED:
                 return (self._close_error,)
             control_error: BaseException | None = None
-            try:
-                self.mark_for_deletion()
-            except (KeyboardInterrupt, SystemExit) as error:
-                control_error = error
-            except Exception as error:
-                errors.append(error)
+            if self._state is not _HandleState.PUBLISHED:
+                try:
+                    self.mark_for_deletion()
+                except (KeyboardInterrupt, SystemExit) as error:
+                    control_error = error
+                except Exception as error:
+                    errors.append(error)
             try:
                 self.close()
             except (KeyboardInterrupt, SystemExit) as error:
@@ -1754,6 +1815,71 @@ class _OwnedTemporaryFile:
                     "Temporary-file cleanup failed; a temporary directory entry "
                     "may remain."
                 )
+
+
+def _publish_temporary_file(
+    temporary: _OwnedTemporaryFile,
+    parent: _OwnedDirectoryHandle,
+    basename: str,
+) -> None:
+    """Atomically publish a temporary file relative to its destination directory."""
+    if temporary._api is not parent._api:
+        raise WindowsAtomicError(
+            "Temporary file and destination directory use different native APIs"
+        )
+
+    if temporary.volume != parent.volume:
+        raise WindowsAtomicError(
+            "Temporary file and destination directory are on different volumes"
+        )
+
+    if parent.volume is None:
+        raise UnsupportedPlatformError(
+            "Destination directory has no verified volume"
+        )
+
+    _validate_component(
+        basename,
+        max_length=parent.volume.max_component_length,
+    )
+
+    first, second = sorted((temporary, parent), key=id)
+
+    with first._state_lock:
+        with second._state_lock:
+            temporary_handle = temporary._require_open_handle()
+            parent_handle = parent._require_open_handle()
+
+            if temporary._active_operation_count or parent._active_operation_count:
+                raise WindowsAtomicError(
+                    "Cannot publish while either handle has an active operation"
+                )
+
+            rename_info, rename_info_size = _build_file_rename_info(
+                parent_handle,
+                basename,
+            )
+
+            io_status = _IO_STATUS_BLOCK()
+
+            status = _signed_ntstatus(
+                temporary._api.nt_set_information_file(
+                    temporary_handle,
+                    ctypes.byref(io_status),
+                    ctypes.byref(rename_info),
+                    rename_info_size,
+                    _FILE_RENAME_INFORMATION_CLASS,
+                )
+            )
+
+            if status < 0 or status == _STATUS_PENDING:
+                raise _ntstatus_error(
+                    "NtSetInformationFile(FileRenameInformation)",
+                    status,
+                    temporary._api.rtl_nt_status_to_dos_error,
+                )
+
+            temporary._state = _HandleState.PUBLISHED
 
 
 def _cleanup_after_failure(
@@ -1868,7 +1994,7 @@ def _create_temporary_file(
                 ntstatus=status,
             )
 
-        temporary = _OwnedTemporaryFile(file_handle.value, api, name)
+        temporary = _OwnedTemporaryFile(file_handle.value, api, name, parent.volume)
         if io_status.information != _FILE_CREATED:
             cleanup_errors: list[BaseException] = []
             try:

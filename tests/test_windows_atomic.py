@@ -58,6 +58,11 @@ class FakeNativeApi:
         self.temp_contents = bytearray()
         self.flush_result = 1
         self.disposition_result = 1
+        self.rename_result = 1
+        self.rename_error = 5
+        self.rename_calls = []
+        self.nt_rename_status = 0
+        self.nt_rename_calls = []
         self.close_result = 1
         self.close_handle_exception = None
         self.io_status_information = atomic._FILE_CREATED
@@ -160,6 +165,40 @@ class FakeNativeApi:
         )
         return self.nt_create_status
 
+    def nt_set_information_file(
+        self, handle, io_status_block, information, length, info_class
+    ):
+        rename_info = ctypes.cast(
+            information,
+            ctypes.POINTER(atomic._FILE_RENAME_INFO),
+        ).contents
+
+        filename = ctypes.string_at(
+            ctypes.addressof(rename_info)
+            + atomic._FILE_RENAME_INFO.file_name.offset,
+            rename_info.file_name_length,
+        )
+
+        io_status = ctypes.cast(
+            io_status_block,
+            ctypes.POINTER(atomic._IO_STATUS_BLOCK),
+        ).contents
+        io_status.status = self.nt_rename_status
+        io_status.information = 0
+
+        self.nt_rename_calls.append(
+            (
+                handle,
+                info_class,
+                length,
+                rename_info.replace_if_exists,
+                rename_info.root_directory,
+                filename,
+            )
+        )
+
+        return self.nt_rename_status
+
     def nt_close(self, handle):
         self.nt_close_calls.append(handle)
         self.closed_handles.append(handle)
@@ -198,6 +237,29 @@ class FakeNativeApi:
         return self.flush_result
 
     def set_file_information_by_handle(self, handle, info_class, info, size):
+        if info_class == atomic._FILE_RENAME_INFO_CLASS:
+            rename_info = ctypes.cast(
+                info,
+                ctypes.POINTER(atomic._FILE_RENAME_INFO),
+            ).contents
+            filename = ctypes.string_at(
+                ctypes.addressof(rename_info) + atomic._FILE_RENAME_INFO.file_name.offset,
+                rename_info.file_name_length,
+            )
+            self.rename_calls.append(
+                (
+                    handle,
+                    info_class,
+                    size,
+                    rename_info.replace_if_exists,
+                    rename_info.root_directory,
+                    filename,
+                )
+            )
+            if not self.rename_result:
+                self.last_error_code = self.rename_error
+            return self.rename_result
+
         self.disposition_calls.append((handle, info_class, size))
         if not self.disposition_result:
             self.last_error_code = 5
@@ -675,6 +737,75 @@ class TestWindowsTemporaryFile(unittest.TestCase):
         temporary.close()
         self.assertEqual(self.api.nt_close_calls, [self.api.created_file_handle])
 
+    def test_publish_uses_handle_relative_no_replace_rename(self):
+        temporary = self.create()
+
+        atomic._publish_temporary_file(
+            temporary,
+            self.parent,
+            "baseline.json",
+        )
+
+        self.assertIs(
+            temporary._state,
+            atomic._HandleState.PUBLISHED,
+        )
+        self.assertEqual(len(self.api.nt_rename_calls), 1)
+
+        (
+            handle,
+            info_class,
+            size,
+            replace_if_exists,
+            root_directory,
+            filename,
+        ) = self.api.nt_rename_calls[0]
+
+        self.assertEqual(handle, self.api.created_file_handle)
+        self.assertEqual(
+            info_class,
+            atomic._FILE_RENAME_INFORMATION_CLASS,
+        )
+        self.assertEqual(replace_if_exists, 0)
+        self.assertEqual(root_directory, self.api.created_handle)
+        self.assertEqual(filename, "baseline.json".encode("utf-16-le"))
+        self.assertGreater(size, len(filename))
+        self.assertEqual(self.api.disposition_calls, [])
+
+        temporary.discard()
+
+        self.assertEqual(
+            self.api.nt_close_calls,
+            [self.api.created_file_handle],
+        )
+        self.assertEqual(self.api.disposition_calls, [])
+
+    def test_publish_failure_preserves_open_state_and_native_error(self):
+        temporary = self.create()
+        self.api.nt_rename_status = -1073741771
+
+        with self.assertRaises(atomic.WindowsAtomicError) as raised:
+            atomic._publish_temporary_file(
+                temporary,
+                self.parent,
+                "baseline.json",
+            )
+
+        self.assertEqual(raised.exception.ntstatus, -1073741771)
+        self.assertEqual(raised.exception.winerror, 5)
+        self.assertIs(temporary._state, atomic._HandleState.OPEN)
+        self.assertEqual(len(self.api.nt_rename_calls), 1)
+
+        temporary.discard()
+
+        self.assertEqual(len(self.api.disposition_calls), 1)
+        self.assertEqual(
+            self.api.nt_close_calls,
+            [self.api.created_file_handle],
+        )
+
+
+
     def test_create_uses_exclusive_relative_file_create_and_secure_descriptor(self):
         temporary = self.create()
         arguments = self.api.file_create_calls[0]
@@ -701,6 +832,7 @@ class TestWindowsTemporaryFile(unittest.TestCase):
         )
         self.assertEqual(arguments[5], atomic._FILE_ATTRIBUTE_NORMAL)
         self.assertTrue(re.fullmatch(r"\.sentinellite-[0-9a-f]{32}\.tmp", temporary.name))
+        self.assertEqual(temporary.volume, self.parent.volume)
         self.verify_mock.assert_called_once_with(
             self.api.created_file_handle,
             self.security,
@@ -1204,6 +1336,56 @@ class TestWindowsTemporaryFileIntegration(unittest.TestCase):
                 parent.close()
 
 
+    def test_publish_temporary_file_atomically_on_ntfs(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            destination_directory = directory / "held-parent"
+            destination_directory.mkdir()
+            destination = destination_directory / "baseline.json"
+
+            _parsed, parent = atomic._open_destination_parent(destination)
+            temporary = None
+
+            try:
+                expected_payload = b"stage-three atomic publication"
+
+                temporary = atomic._create_write_flush_temporary_file(
+                    parent,
+                    expected_payload,
+                )
+
+                temporary_name = temporary.name
+                temporary_path = destination_directory / temporary_name
+
+                self.assertTrue(temporary_path.exists())
+                self.assertFalse(destination.exists())
+
+                atomic._publish_temporary_file(
+                    temporary,
+                    parent,
+                    destination.name,
+                )
+
+                self.assertIs(
+                    temporary._state,
+                    atomic._HandleState.PUBLISHED,
+                )
+
+                temporary.close()
+                temporary = None
+
+                self.assertTrue(destination.is_file())
+                self.assertEqual(destination.read_bytes(), expected_payload)
+                self.assertFalse(temporary_path.exists())
+
+            finally:
+                if temporary is not None:
+                    temporary.discard()
+                parent.close()
+
+
+
+
 class TestWindowsPathValidation(unittest.TestCase):
     cwd = r"C:\Users\Alice\project"
 
@@ -1365,6 +1547,44 @@ class TestWindowsAbi(unittest.TestCase):
             value.encode("utf-16-le"),
         )
         self.assertEqual(backing_buffer[unicode_string.length // 2], 0)
+
+    def test_file_rename_info_uses_utf16_and_no_replace_semantics(self):
+        basename = "baseline-\U0001F4C4.json"
+        parent_handle = 0x1234
+
+        buffer, size = atomic._build_file_rename_info(
+            parent_handle,
+            basename,
+        )
+        information = ctypes.cast(
+            buffer,
+            ctypes.POINTER(atomic._FILE_RENAME_INFO),
+        ).contents
+        expected_name = basename.encode("utf-16-le")
+
+        self.assertEqual(
+            size,
+            atomic._FILE_RENAME_INFO.file_name.offset + len(expected_name),
+        )
+
+        self.assertEqual(information.replace_if_exists, 0)
+        self.assertEqual(information.root_directory, parent_handle)
+        self.assertEqual(information.file_name_length, len(expected_name))
+        self.assertEqual(
+            ctypes.string_at(
+                ctypes.addressof(buffer)
+                + atomic._FILE_RENAME_INFO.file_name.offset,
+                information.file_name_length,
+            ),
+            expected_name,
+        )
+
+    def test_file_rename_info_rejects_invalid_basename(self):
+        with self.assertRaises(ValueError):
+            atomic._build_file_rename_info(0x1234, "")
+
+        with self.assertRaises(UnicodeEncodeError):
+            atomic._build_file_rename_info(0x1234, chr(0xD800))
 
 
 class TestWindowsHandleCapabilities(unittest.TestCase):
